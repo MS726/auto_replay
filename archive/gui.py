@@ -117,11 +117,12 @@ class Window(QMainWindow):
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
         self.channels = self.table("방송인", ["방송인", "자동 녹화", "방송 상태", "화질", "녹화 시작", "경과", "용량"])
-        self.processing = self.table("녹화 및 영상 처리", ["방송", "상태", "다운로드", "종료 시간", "저장 폴더", "오류"])
+        self.processing = self.table("녹화 및 영상 처리", [
+            "방송", "상태", "진행률", "영상 날짜", "종료 시간", "저장 폴더", "오류"])
         header = self.processing.horizontalHeader()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((4, 245), (5, 145)):
+        for column, width in ((5, 220), (6, 125)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             header.resizeSection(column, width)
         self.uploads = self.table("YouTube", ["파일", "상태", "진행률", "전송 속도", "시도", "영상 URL", "오류"])
@@ -248,17 +249,22 @@ class Window(QMainWindow):
                 label += f" · 녹화 {row['take']}"
         state = STATES[row["state"]]
         percent = ""
-        if is_vod:
+        if row["state"] == "processing" and (current := row.get("processing_progress")):
+            state, progress = current
+            if progress is not None:
+                percent = f"{progress}%"
+        elif row["state"] == "archived":
+            percent = "100%"
+        elif is_vod:
             if "download_bytes" in row:
                 state += f" · {row['download_bytes'] / 1024**2:.1f} MiB"
             if "download_percent" in row:
                 percent = f"{row['download_percent']}%"
             elif row["state"] in {"vod_queued", "vod_downloading"}:
                 percent = "0%" if data.get("duration") else "확인 불가"
-            elif not row["state"].startswith("vod_"):
-                percent = "100%"
         ended = datetime.fromisoformat(row["ended"]).strftime("%Y-%m-%d %H:%M") if row["ended"] else ""
-        return [label, state, percent, ended, row["folder"], row["error"]]
+        video_date = data.get("video_date", data.get("date")) if is_vod else data.get("date")
+        return [label, state, percent, video_date or "확인 불가", ended, row["folder"], row["error"]]
 
     @staticmethod
     def record_cells(record):

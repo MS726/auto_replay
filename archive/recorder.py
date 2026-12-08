@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from .chzzk_api import API, WEB, configure_streamlink
+from .ffmpeg_progress import PROGRESS_ARGUMENTS, read_media_progress
 from .network import windows_proxy
 
 class CaptureStop(asyncio.Event):
@@ -37,13 +38,6 @@ def open_stream(channel, quality, cookies, *, video=False):
                     if key not in {"best", "worst"} and stream is streams[quality]), quality))
     return streams[quality].open(), actual
 
-async def read_media_progress(reader, on_media_time):
-    async for line in reader:
-        field, _, value = line.strip().partition(b"=")
-        if field == b"out_time_us" and value.isdigit():
-            on_media_time(int(value) / 1_000_000)
-
-
 async def record(channel, quality, cookies, folder, stop, on_progress, drain, *, video=False,
                  on_media_time=None):
     source = None
@@ -58,7 +52,7 @@ async def record(channel, quality, cookies, folder, stop, on_progress, drain, *,
         pieces = sorted(Path(folder).glob("capture-*.ts"))
         index = int(pieces[-1].stem.split("-")[-1]) + 1 if pieces else 1
         path = Path(folder) / f"capture-{index:08d}.ts"
-        progress_args = ["-progress", "pipe:1", "-stats_period", "0.5"] if on_media_time else []
+        progress_args = PROGRESS_ARGUMENTS if on_media_time else ()
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
             *progress_args,

@@ -234,6 +234,7 @@ class VodTests(unittest.IsolatedAsyncioTestCase):
         self.manager.vod_stops = {}
         self.manager.vod_progress = {}
         self.manager.vod_percent = {}
+        self.manager.processing_progress = {}
         self.manager.gaps = {}
         self.manager.api_limit = asyncio.Lock()
         self.manager.cookies = AsyncMock(return_value=None)
@@ -384,6 +385,19 @@ class VodTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(key, self.manager.vod_percent)
         self.assertEqual(self.manager.db.conn.execute("SELECT state FROM broadcasts").fetchone()["state"], "ended")
 
+    async def test_vod_date_prefers_original_broadcast_over_publication(self):
+        self.metadata["liveOpenDate"] = "2026-12-06T14:30:00Z"
+        row = await self.queue()
+        self.assertEqual(json.loads(row["data"])["video_date"], "2026-12-06")
+        del self.metadata["liveOpenDate"]
+        with patch.object(chzzk_api, "vod", return_value=self.metadata):
+            await self.manager.queue_vod("124", False)
+            del self.metadata["publishDate"]
+            await self.manager.queue_vod("125", False)
+        rows = self.manager.db.conn.execute("SELECT data FROM broadcasts ORDER BY rowid").fetchall()
+        self.assertEqual([json.loads(row["data"])["video_date"] for row in rows],
+                         ["2026-12-06", "2026-12-07", None])
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "미디어 도구 필요")
     async def test_download_flows_through_ffmpeg_and_explicit_upload_queue(self):
         import io
@@ -496,9 +510,15 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
                                 "sine=frequency=440", "-t", "3", "-c:v", "mpeg2video",
                                 "-g", "12", "-c:a", "aac", "-f", "mpegts",
                                 str(directory / f"capture-{index:08d}.ts")], check=True)
-            files = await video_processor.process(directory, "test", 43140, 100000)
+            progress = Mock()
+            files = await video_processor.process(directory, "test", 43140, 100000, report=progress)
             self.assertGreater(len(files), 1)
             self.assertTrue(all(file.stat().st_size <= 100000 for file in files))
             self.assertEqual(len(list(directory.glob("capture-*.ts"))), 2)
             durations = [await video_processor.probe(file) for file in files]
             self.assertAlmostEqual(sum(duration for duration, _ in durations), 6, delta=0.5)
+            events = [call.args for call in progress.call_args_list]
+            for stage in ("MP4 변환 (1/2)", "MP4 변환 (2/2)", "영상 병합", "영상 분할"):
+                with self.subTest(stage=stage):
+                    self.assertIn((stage, 0), events)
+                    self.assertTrue(any(name == stage and 0 < percent < 100 for name, percent in events))

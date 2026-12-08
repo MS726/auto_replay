@@ -38,6 +38,7 @@ class Manager:
         self.vod_stops = {}
         self.vod_progress = {}
         self.vod_percent = {}
+        self.processing_progress = {}
         self.confirmations = {}
         self.record_info = {}
         self.last_live = {}
@@ -321,13 +322,15 @@ class Manager:
         channel = vod["channel"]
         cid = channel.get("channelId") or ""
         profile = self.db.channels().get(cid, {})
-        recorded = vod.get("liveOpenDate") or vod.get("publishDate") or datetime.now(KST).isoformat()
+        recorded = vod.get("liveOpenDate") or vod.get("publishDate")
         data = broadcast_metadata(
-            dict(openDate=recorded, adult=vod["adult"], liveTitle=vod.get("videoTitle") or f"다시보기 {video}",
+            dict(openDate=recorded or datetime.now(KST).isoformat(), adult=vod["adult"],
+                 liveTitle=vod.get("videoTitle") or f"다시보기 {video}",
                  liveCategoryValue=vod.get("videoCategoryValue") or vod.get("videoCategory")),
             profile | dict(name=channel["channelName"], upload=upload))
         duration = vod.get("duration")
-        data.update(video=video, source_url=f"{chzzk_api.WEB}/video/{video}",
+        data.update(video=video, video_date=data["date"] if recorded else None,
+                    source_url=f"{chzzk_api.WEB}/video/{video}",
                     duration=duration if type(duration) in {int, float} and duration > 0 else None,
                     quality=profile.get("quality") or self.settings["quality"])
         destination = Path(folder or profile.get("folder") or self.settings["folder"]).expanduser().resolve() / key
@@ -458,10 +461,16 @@ class Manager:
         if key in self.gaps:
             self.note(f"{key} 마지막 수신 이후 {time.time() - self.gaps.pop(key):.0f}초 · 영상 미수신 가능")
         self.db.execute("UPDATE broadcasts SET state='processing' WHERE id=?", (key,))
-        data = json.loads(row["data"])
+        self.processing_progress[key] = ("원본 확인 중", None)
+
+        def report(stage, percent):
+            self.processing_progress[key] = stage, percent
+
         try:
+            data = json.loads(row["data"])
             files = await video_processor.process(row["folder"], self.settings["filename"].format(**data),
-                                                  self.settings["split_seconds"], self.settings["limit_bytes"])
+                                                  self.settings["split_seconds"], self.settings["limit_bytes"],
+                                                  report=report)
             with self.db.conn:
                 if data["upload"]:
                     for part, path in enumerate(files, 1 if len(files) > 1 else 0):
@@ -474,6 +483,8 @@ class Manager:
             self.db.execute("UPDATE broadcasts SET state='failed',error=? WHERE id=?",
                             (str(error)[:300], key))
             self.note(f"{key} 영상 처리 실패 ({type(error).__name__})")
+        finally:
+            self.processing_progress.pop(key, None)
 
     async def send(self, row):
         key = (row["broadcast"], row["part"])
@@ -562,6 +573,8 @@ class Manager:
                     pass
             if key in self.vod_percent:
                 row["download_percent"] = self.vod_percent[key]
+            if key in self.processing_progress:
+                row["processing_progress"] = self.processing_progress[key]
         uploads = [dict(row) for row in self.db.conn.execute("SELECT * FROM uploads ORDER BY rowid DESC LIMIT 500")]
         target = Path(self.settings["folder"]).expanduser().resolve()
         while not target.exists() and target != target.parent:

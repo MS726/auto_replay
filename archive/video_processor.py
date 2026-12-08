@@ -5,12 +5,20 @@ import re
 import subprocess
 from pathlib import Path
 
-async def command(tool, *args):
+from .ffmpeg_progress import PROGRESS_ARGUMENTS, read_media_progress
+
+async def command(tool, *args, on_media_time=None):
+    progress_args = PROGRESS_ARGUMENTS if on_media_time else ()
     proc = await asyncio.create_subprocess_exec(
-        tool, *map(str, args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        tool, *progress_args, *map(str, args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
-        out, err = await proc.communicate()
+        if on_media_time:
+            _, err = await asyncio.gather(read_media_progress(proc.stdout, on_media_time), proc.stderr.read())
+            await proc.wait()
+            out = b""
+        else:
+            out, err = await proc.communicate()
     except asyncio.CancelledError:
         if proc.returncode is None:
             proc.kill()
@@ -35,7 +43,36 @@ async def probe(path):
 def safe_name(value):
     return (re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value)[:110].strip(" .") or "방송")
 
-async def process(folder, name, seconds, size_limit):
+async def estimate_duration(path):
+    try:
+        output = await command("ffprobe", "-v", "error", "-show_entries", "format=duration",
+                               "-of", "default=noprint_wrappers=1:nokey=1", path)
+        duration = float(output.strip())
+    except (ValueError, OSError):
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
+def stage_callback(report, stage, duration):
+    if report is None:
+        return None
+    report(stage, 0 if duration else None)
+    if duration is None:
+        return None
+
+    previous = 0
+
+    def received(seconds):
+        nonlocal previous
+        percent = min(99, int(seconds * 100 / duration))
+        if percent > previous:
+            previous = percent
+            report(stage, percent)
+
+    return received
+
+
+async def process(folder, name, seconds, size_limit, *, report=None):
     folder = Path(folder)
     captures = sorted(p for p in folder.glob("capture-*.ts") if p.stat().st_size)
     if not captures:
@@ -45,9 +82,11 @@ async def process(folder, name, seconds, size_limit):
     signatures = []
     for index, capture in enumerate(captures):
         dest = folder / f"work-{index:05d}.mp4"
+        stage = "MP4 변환" if len(captures) == 1 else f"MP4 변환 ({index + 1}/{len(captures)})"
+        expected = await estimate_duration(capture) if report else None
         await command("ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y",
                       "-fflags", "+genpts", "-i", capture, "-map", "0:v:0", "-map", "0:a?",
-                      "-c", "copy", dest)
+                      "-c", "copy", dest, on_media_time=stage_callback(report, stage, expected))
         duration, streams = await probe(dest)
         remuxed.append(dest)
         durations.append(duration)
@@ -60,7 +99,8 @@ async def process(folder, name, seconds, size_limit):
         listing.write_text("".join(f"file {p.name}\n" for p in remuxed), encoding="utf-8")
         merged = folder / "merged.mp4"
         await command("ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y",
-                      "-f", "concat", "-safe", "1", "-i", listing, "-c", "copy", merged)
+                      "-f", "concat", "-safe", "1", "-i", listing, "-c", "copy", merged,
+                      on_media_time=stage_callback(report, "영상 병합", sum(durations)))
     duration, _ = await probe(merged)
     if abs(duration - sum(durations)) > max(1, len(durations) * 0.2):
         raise ValueError("병합 전후 영상 길이 불일치")
@@ -68,13 +108,15 @@ async def process(folder, name, seconds, size_limit):
     if duration >= min(seconds + 60, 43200) or merged.stat().st_size > size_limit:
         step = min(seconds, duration * size_limit / merged.stat().st_size * 0.95
                    if merged.stat().st_size > size_limit else seconds)
-        for _ in range(8):
+        for attempt in range(8):
             for item in folder.glob("split-*.mp4"):
                 item.unlink()
             await command("ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y",
                           "-i", merged, "-map", "0", "-c", "copy", "-f", "segment",
                           "-segment_time", f"{step:.3f}", "-reset_timestamps", "1",
-                          folder / "split-%05d.mp4")
+                          folder / "split-%05d.mp4",
+                          on_media_time=stage_callback(
+                              report, "영상 분할" if not attempt else f"영상 분할 재시도 ({attempt + 1}/8)", duration))
             parts = sorted(folder.glob("split-*.mp4"))
             info = [await probe(part) for part in parts]
             if (len(parts) > 1 and abs(sum(p[0] for p in info) - duration) <= max(1, len(parts) * 0.2)
