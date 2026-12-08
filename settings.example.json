@@ -1,0 +1,20 @@
+{
+  "folder": "Recordings",
+  "quality": "best",
+  "poll": 30,
+  "end_checks": 2,
+  "drain": 45,
+  "recordings": 4,
+  "uploads": 1,
+  "privacy": "private",
+  "adult": true,
+  "general_session": true,
+  "split_seconds": 43140,
+  "limit_bytes": 250000000000,
+  "retries": 6,
+  "delete_uploaded": false,
+  "tray": true,
+  "dark": true,
+  "filename": "{date}_{name}_{title}",
+  "title": "[{date}] {name} - {title}"
+}
