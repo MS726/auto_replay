@@ -36,6 +36,45 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["proxies"], proxy)
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
 
+    def test_vod_metadata_uses_same_user_agent_as_streamlink(self):
+        from streamlink import Streamlink
+
+        data = {"adult": False, "channel": {"channelName": "시험"}}
+        response = Mock(status_code=200)
+        response.json.return_value = {"code": 200, "content": data}
+        with patch.object(chzzk_api.requests, "get", return_value=response) as get:
+            self.assertEqual(chzzk_api.vod("123"), data)
+        self.assertEqual(get.call_args.args[0], f"{chzzk_api.API}/v3/videos/123")
+        self.assertEqual(get.call_args.kwargs["headers"]["User-Agent"], Streamlink().http.headers["User-Agent"])
+
+    def test_vod_uses_same_endpoint_for_listing_and_streamlink(self):
+        cookies = {"NID_AUT": "test", "NID_SES": "test"}
+        data = {"adult": False, "channel": {"channelName": "시험"}}
+        payload = {"code": 200, "content": data}
+        with patch.object(chzzk_api, "request_http", return_value=payload) as request, \
+                patch.object(chzzk_api, "request_payload") as v2:
+            self.assertEqual(chzzk_api.vod("123", cookies), data)
+            with requests.Session() as session:
+                chzzk_api.configure_streamlink(session, "123", cookies, video=True)
+                response = session.get(f"{chzzk_api.API}/v2/videos/123")
+                self.assertEqual(response.json(), payload)
+            self.assertEqual(request.call_count, 2)
+            for call in request.call_args_list:
+                self.assertEqual(call.args, (f"{chzzk_api.API}/v3/videos/123", cookies))
+            v2.assert_not_called()
+
+    def test_vod_falls_back_to_v2_on_network_failure_but_not_on_permission_failure(self):
+        data = {"adult": False, "channel": {"channelName": "시험"}}
+        with patch.object(chzzk_api, "request_http", side_effect=chzzk_api.TransportFailure("test timeout")), \
+                patch.object(chzzk_api, "request_payload", return_value={"code": 200, "content": data}) as fallback:
+            self.assertEqual(chzzk_api.vod("123"), data)
+            fallback.assert_called_once_with(f"{chzzk_api.API}/v2/videos/123", None)
+        with patch.object(chzzk_api, "request_http", return_value={"code": 403}), \
+                patch.object(chzzk_api, "request_payload") as fallback:
+            with self.assertRaisesRegex(chzzk_api.LookupError, "시청 권한"):
+                chzzk_api.vod("123")
+            fallback.assert_not_called()
+
     def test_network_diagnostics_keep_secrets_out_of_errors(self):
         cases = (
             (requests.exceptions.SSLError, "HTTPS 인증서"),
@@ -217,10 +256,72 @@ class DatabaseMigrationTests(unittest.TestCase):
         self.addCleanup(db.conn.close)
         previous = db.latest_recording("channel", 123)
         self.assertEqual((previous["take"], previous["folder"], previous["state"]), (1, "existing", "archived"))
+        self.assertEqual(previous["history_hidden"], 0)
         db.execute(
             "INSERT INTO broadcasts(id,channel,live_id,data,folder,state,take) VALUES(?,?,?,?,?,?,?)",
             ("channel-123-2", "channel", 123, "{}", "new", "open", 2))
         self.assertEqual(db.latest_recording("channel", 123)["id"], "channel-123-2")
+
+    def test_history_from_previous_version_can_be_removed_without_affecting_work(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "archive.sqlite3"
+        media = folder / "saved.mp4"
+        media.write_bytes(b"saved video")
+        with sqlite3.connect(path) as legacy:
+            legacy.executescript("""
+                CREATE TABLE broadcasts (
+                    id TEXT PRIMARY KEY, channel TEXT NOT NULL, live_id INTEGER NOT NULL,
+                    data TEXT NOT NULL, folder TEXT NOT NULL, state TEXT NOT NULL,
+                    ended TEXT, error TEXT, take INTEGER NOT NULL DEFAULT 1,
+                    UNIQUE(channel,live_id,take));
+            """)
+            legacy.executemany("INSERT INTO broadcasts(id,channel,live_id,data,folder,state) VALUES(?,?,?,?,?,?)", [
+                ("vod-123", "channel", -123, "{}", str(folder), "archived"),
+                ("channel-234", "channel", 234, "{}", str(folder), "archived"),
+                ("channel-345", "channel", 345, "{}", str(folder), "open"),
+                ("channel-456", "channel", 456, "{}", str(folder), "open"),
+                ("enabled-567", "enabled", 567, "{}", str(folder), "open"),
+                ("channel-678", "channel", 678, "{}", str(folder), "failed"),
+            ])
+        legacy.close()
+
+        manager = Manager()
+        manager.settings = {"folder": str(folder)}
+        manager.status, manager.record_info, manager.stops = {}, {}, {}
+        manager.last_live = {}
+        manager.vod_progress, manager.vod_percent, manager.processing_progress = {}, {}, {}
+        manager.vod_stops, manager.progress = {}, {}
+        manager.db = Database(path)
+        try:
+            manager.db.execute("INSERT INTO channels VALUES (?,?)", ("enabled", '{"enabled": true}'))
+            manager.stops["channel-345"] = recorder.CaptureStop()
+            manager.db.execute("INSERT INTO uploads(broadcast,part,file,size,mtime) VALUES(?,?,?,?,?)",
+                               ("vod-123", 1, str(media), media.stat().st_size, 0))
+            broadcasts = manager.snapshot()[4]
+            self.assertEqual(len(broadcasts), 6)
+            self.assertEqual([row["id"] for row in broadcasts if row.get("idle_live")],
+                             ["enabled-567", "channel-456"])
+            self.assertEqual([row["id"] for row in broadcasts if row.get("can_stop_recording")], ["channel-345"])
+            self.assertTrue(manager.remove_history("vod-123"))
+            self.assertTrue(manager.remove_history("channel-234"))
+            self.assertTrue(manager.remove_history("channel-456"))
+            self.assertTrue(manager.remove_history("channel-678"))
+            self.assertFalse(manager.remove_history("vod-123"))
+            self.assertFalse(manager.remove_history("channel-345"))
+            self.assertTrue(manager.remove_history("enabled-567"))
+        finally:
+            manager.db.conn.close()
+
+        manager.db = Database(path)
+        self.addCleanup(manager.db.conn.close)
+        broadcasts, uploads = manager.snapshot()[4:6]
+        self.assertEqual([row["id"] for row in broadcasts], ["channel-345"])
+        self.assertEqual(uploads[0]["broadcast"], "vod-123")
+        self.assertEqual(manager.db.latest_recording("channel", 234)["state"], "archived")
+        dismissed = manager.db.latest_recording("channel", 456)
+        self.assertEqual(dismissed["state"], "failed")
+        self.assertTrue(json.loads(dismissed["data"])["manual_stop"])
+        self.assertEqual(media.read_bytes(), b"saved video")
 
 class VodTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -361,6 +462,53 @@ class VodTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["state"], "vod_failed")
         self.assertFalse((Path(row["folder"]) / "capture-00000001.ts").exists())
         self.assertIsNone(self.manager.db.conn.execute("SELECT 1 FROM uploads").fetchone())
+        self.manager.note.assert_called_once_with(
+            "vod-123 다시보기 다운로드 실패 (ValueError) · 다운로드한 다시보기의 길이가 원본과 다릅니다 (받은 영상 5초, 원본 120초)")
+
+    def test_vod_uses_mpegts_for_streamlink_muxing(self):
+        session = Mock()
+        stream = Mock()
+        session.streams.return_value = {"1080p": stream, "best": stream}
+        with patch("streamlink.Streamlink", return_value=session):
+            _, quality = recorder.open_stream("123", "best", None, video=True)
+            self.assertEqual(quality, "1080p")
+            session.set_option.assert_any_call("ffmpeg-fout", "mpegts")
+            session.set_option.reset_mock()
+            recorder.open_stream("channel", "best", None)
+            self.assertNotIn("ffmpeg-fout", [call.args[0] for call in session.set_option.call_args_list])
+
+    def test_vod_skips_muxing_only_when_the_transport_stream_contains_the_aac_track(self):
+        from streamlink.stream.dash import DASHStream
+
+        for codecs, expected in (("avc1.64002a,mp4a.40.2", True), ("avc1.64002a", False)):
+            with self.subTest(codecs=codecs):
+                session = Mock()
+                stream = Mock(spec=DASHStream)
+                audio = Mock(codecs="mp4a.40.2")
+                stream.video_representation = Mock(mimeType="video/mp2t", codecs=codecs)
+                stream.audio_representation = audio
+                session.streams.return_value = {"1080p": stream, "best": stream}
+                with patch("streamlink.Streamlink", return_value=session):
+                    recorder.open_stream("123", "best", None, video=True)
+                self.assertIs(stream.audio_representation, None if expected else audio)
+
+    async def test_plugin_http_error_explains_failure_without_exposing_playback_key(self):
+        from streamlink.exceptions import PluginError
+
+        row = await self.queue()
+        key = row["id"]
+        stop = self.manager.vod_stops[key] = recorder.CaptureStop()
+        response = requests.Response()
+        response.status_code = 403
+        plugin_error = PluginError("Unable to open URL: https://example.test/?key=signed-key")
+        plugin_error.__cause__ = requests.HTTPError("signed-key", response=response)
+        with patch.object(recorder, "record", new=AsyncMock(side_effect=plugin_error)):
+            await self.manager.download_vod(row, stop)
+        row = self.manager.db.conn.execute("SELECT state,error FROM broadcasts WHERE id=?", (key,)).fetchone()
+        self.assertEqual(row["state"], "vod_failed")
+        self.assertIn("시청 권한", row["error"])
+        self.assertIn("HTTP 403", row["error"])
+        self.manager.note.assert_called_once_with(f"{key} 다시보기 다운로드 실패 (PluginError) · {row['error']}")
 
     async def test_progress_uses_video_time_and_reaches_completion_only_after_validation(self):
         self.metadata["duration"] = 120
@@ -458,6 +606,43 @@ class UploadTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg 필요")
 class MediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_single_ts_splits_directly_and_keeps_the_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            source = folder / "capture-00000001.ts"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=96x64:rate=10", "-f", "lavfi", "-i",
+                            "sine=frequency=440", "-t", "95", "-c:v", "mpeg2video",
+                            "-g", "10", "-b:v", "200k", "-c:a", "aac", "-f", "mpegts", str(source)], check=True)
+            previous_temp = folder / "work-00000.mp4"
+            previous_temp.write_bytes(b"left over from an earlier run")
+            progress = Mock()
+            limit = 200 * 1024**2
+            files = await video_processor.process(folder, "direct", 30, limit, report=progress)
+            self.assertGreater(len(files), 1)
+            self.assertTrue(source.is_file())
+            self.assertFalse(previous_temp.exists())
+            self.assertNotIn("MP4 변환", [call.args[0] for call in progress.call_args_list])
+            info = [await video_processor.probe(part) for part in files]
+            self.assertAlmostEqual(sum(duration for duration, _ in info), 95, delta=1)
+            for duration, streams in info:
+                self.assertLess(duration, 90)
+                self.assertEqual({stream[0] for stream in streams}, {"video", "audio"})
+
+            original_split = video_processor.split_video
+
+            async def split_after_remux(folder, path, *args, **kwargs):
+                if path.suffix == ".ts":
+                    raise ValueError("invalid direct split")
+                return await original_split(folder, path, *args, **kwargs)
+
+            fallback = Mock()
+            with patch.object(video_processor, "split_video", new=split_after_remux):
+                files = await video_processor.process(folder, "fallback", 30, limit, report=fallback)
+            self.assertGreater(len(files), 1)
+            self.assertIn("MP4 변환", [call.args[0] for call in fallback.call_args_list])
+            self.assertTrue(source.is_file())
+
     async def test_record_from_stream_to_transport_stream(self):
         import io
         with tempfile.TemporaryDirectory() as temp:

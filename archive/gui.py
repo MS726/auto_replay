@@ -5,7 +5,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QSettings, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
@@ -18,6 +18,8 @@ from . import chzzk_api, config, credential_store, naver_auth, startup, youtube_
 from .cookie_manager import netscape
 from .task_manager import Manager
 
+APP_VERSION = "2026.12.09.1"
+APP_TITLE = f"CHZZK Auto Archive {APP_VERSION}"
 STATES = dict(open="방송 중", ended="변환 대기", processing="영상 처리 중", archived="저장 완료",
               vod_queued="다운로드 대기", vod_downloading="다운로드 중", vod_stopping="다운로드 정리 중",
               vod_paused="다운로드 중지됨", vod_failed="다운로드 실패", vod_canceling="다운로드 취소 중",
@@ -100,9 +102,11 @@ class Window(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("CHZZK Auto Archive")
+        self.setWindowTitle(APP_TITLE)
         self.resize(1100, 680)
         self.settings = config.load()
+        self.table_layout = QSettings(str(config.ROOT / "table-layout.ini"), QSettings.Format.IniFormat, self)
+        QApplication.instance().aboutToQuit.connect(self.table_layout.sync)
         self.theme()
         self.manager = Manager()
         self.closing = False
@@ -116,16 +120,15 @@ class Window(QMainWindow):
         self.result.connect(self.display_result)
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
-        self.channels = self.table("방송인", ["방송인", "자동 녹화", "방송 상태", "화질", "녹화 시작", "경과", "용량"])
+        self.channels = self.table("방송인", [
+            "방송인", "자동 녹화", "방송 상태", "화질", "녹화 시작", "경과", "용량"],
+            (235, 100, 190, 85, 130, 105, 100))
         self.processing = self.table("녹화 및 영상 처리", [
-            "방송", "상태", "진행률", "영상 날짜", "종료 시간", "저장 폴더", "오류"])
-        header = self.processing.horizontalHeader()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((5, 220), (6, 125)):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-            header.resizeSection(column, width)
-        self.uploads = self.table("YouTube", ["파일", "상태", "진행률", "전송 속도", "시도", "영상 URL", "오류"])
+            "방송", "상태", "진행률", "영상 날짜", "종료 시간", "저장 폴더", "오류"],
+            (265, 130, 65, 95, 130, 165, 195))
+        self.uploads = self.table("YouTube", [
+            "파일", "상태", "진행률", "전송 속도", "시도", "영상 URL", "오류"],
+            (240, 125, 65, 95, 65, 185, 215))
         self.uploads.cellDoubleClicked.connect(self.open_video)
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
@@ -167,15 +170,20 @@ class Window(QMainWindow):
         except Exception as error:
             self.notice.emit(f"작업 관리자 시작 실패 ({type(error).__name__})")
 
-    def table(self, title, fields):
+    def table(self, title, fields, widths):
         table = QTableWidget(0, len(fields))
         table.setHorizontalHeaderLabels(fields)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         table.setAlternatingRowColors(True)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        table.horizontalHeader().setStretchLastSection(True)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for column, width in enumerate(widths):
+            saved_width = self.table_layout.value(f"{title}/{fields[column]}", width, type=int)
+            header.resizeSection(column, saved_width if saved_width > 0 else width)
+        header.sectionResized.connect(lambda column, _old, width: self.table_layout.setValue(
+            f"{title}/{fields[column]}", width))
         self.tabs.addTab(table, title)
         return table
 
@@ -225,7 +233,7 @@ class Window(QMainWindow):
             STATES[row["state"]], self.upload_progress(row, progress)[0],
             self.upload_progress(row, progress)[1], row["retries"],
             f"https://youtu.be/{row['video']}" if row["video"] else "", row["error"]]) for row in uploads))
-        self.setWindowTitle(f"CHZZK Auto Archive  ·  여유 공간 {free / 1024**3:.1f} GiB")
+        self.setWindowTitle(f"{APP_TITLE}  ·  여유 공간 {free / 1024**3:.1f} GiB")
         try:
             with (config.ROOT / "archive.log").open("rb") as handle:
                 handle.seek(max(0, (config.ROOT / "archive.log").stat().st_size - 20000))
@@ -247,7 +255,7 @@ class Window(QMainWindow):
             label = f"{data.get('name') or '방송인 정보 없음'} · {title}"
             if row.get("take", 1) > 1:
                 label += f" · 녹화 {row['take']}"
-        state = STATES[row["state"]]
+        state = "녹화 작업 없음" if row.get("idle_live") else STATES[row["state"]]
         percent = ""
         if row["state"] == "processing" and (current := row.get("processing_progress")):
             state, progress = current
@@ -326,6 +334,8 @@ class Window(QMainWindow):
     def processing_actions(self, key, row):
         state = row["state"]
         actions = []
+        if state in {"archived", "failed"} or row.get("idle_live"):
+            actions.append(("기록 삭제", lambda: self.remove_history(key)))
         if state == "failed":
             actions.append(("영상 처리 재시도", lambda: self.retry(key)))
         if key.startswith("vod-"):
@@ -341,13 +351,42 @@ class Window(QMainWindow):
                 actions.append(("다운로드 취소", lambda: self.cancel_vod(key)))
         else:
             cid = row["channel"]
-            if (recording := self.recordings.get(cid)) and recording[4] == key:
+            if row.get("can_stop_recording"):
                 actions.append(("녹화 중지", lambda: self.stop_recording(key)))
             if self.restartable.get(cid) == key:
                 actions.append(("녹화 다시 시작", lambda: self.restart_recording(cid, key)))
             if cid in self.channel_data:
                 actions.append(("등록 해제", lambda: self.delete_channel(cid)))
+        if row.get("error"):
+            actions.append(("오류 상세 보기", lambda: self.show_error(row["error"])))
         return actions
+
+    def remove_history(self, key):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("기록 삭제")
+        dialog.setText("이 항목을 녹화 및 영상 처리 목록에서 삭제할까요?")
+        dialog.setInformativeText("목록에 표시되는 기록을 삭제합니다. 영상 파일은 저장 폴더에서 확인할 수 있습니다.")
+        keep = dialog.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        remove = dialog.addButton("기록 삭제", QMessageBox.ButtonRole.DestructiveRole)
+        dialog.setDefaultButton(keep)
+        dialog.setEscapeButton(keep)
+        dialog.exec()
+        if dialog.clickedButton() is remove:
+            def removed(result):
+                message = "목록에서 기록을 삭제했습니다." if result else "삭제할 수 있는 기록이 없습니다."
+                self.notice.emit(message)
+                self.refresh()
+
+            self.call(lambda: self.manager.remove_history(key), removed)
+
+    def show_error(self, message):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("오류 상세 보기")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse |
+                                       Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        dialog.setText(message)
+        dialog.exec()
 
     def channel_check_requested(self, requested):
         self.notice.emit("방송 상태를 다시 확인합니다." if requested else "자동 녹화가 켜진 방송인을 선택하세요.")

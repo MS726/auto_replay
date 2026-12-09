@@ -6,6 +6,7 @@ BROADCASTS_SCHEMA = """
         id TEXT PRIMARY KEY, channel TEXT NOT NULL, live_id INTEGER NOT NULL,
         data TEXT NOT NULL, folder TEXT NOT NULL, state TEXT NOT NULL,
         ended TEXT, error TEXT, take INTEGER NOT NULL DEFAULT 1,
+        history_hidden INTEGER NOT NULL DEFAULT 0,
         UNIQUE(channel, live_id, take));
 """
 
@@ -25,7 +26,8 @@ class Database:
             PRIMARY KEY(broadcast, part));
         """)
         self.conn.execute(BROADCASTS_SCHEMA)
-        if not self.conn.execute("SELECT 1 FROM pragma_table_info('broadcasts') WHERE name='take'").fetchone():
+        broadcast_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(broadcasts)")}
+        if "take" not in broadcast_columns:
             with self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
                 self.conn.execute("ALTER TABLE broadcasts RENAME TO broadcasts_legacy")
@@ -33,6 +35,9 @@ class Database:
                 columns = "rowid,id,channel,live_id,data,folder,state,ended,error"
                 self.conn.execute(f"INSERT INTO broadcasts({columns}) SELECT {columns} FROM broadcasts_legacy")
                 self.conn.execute("DROP TABLE broadcasts_legacy")
+        elif "history_hidden" not in broadcast_columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE broadcasts ADD COLUMN history_hidden INTEGER NOT NULL DEFAULT 0")
 
     def execute(self, sql, parameters=()):
         with self.conn:

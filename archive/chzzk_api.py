@@ -3,6 +3,7 @@ import re
 from urllib.parse import urlsplit
 
 import requests
+from streamlink.session.http_useragents import DEFAULT as STREAM_USER_AGENT
 
 from .network import BrowserTransportError, proxies_for
 
@@ -48,7 +49,8 @@ def request_http(url, cookies):
     try:
         response = requests.get(url, cookies=cookies, timeout=(8, 12), allow_redirects=False,
                                 proxies=proxies_for(url),
-                                headers={"Accept": "application/json", "Referer": WEB + "/"})
+                                headers={"Accept": "application/json", "Referer": WEB + "/",
+                                         "User-Agent": STREAM_USER_AGENT})
     except requests.exceptions.SSLError:
         raise TransportFailure("치지직 HTTPS 인증서 확인 실패") from None
     except requests.exceptions.ProxyError:
@@ -92,8 +94,7 @@ def request_payload(url, cookies):
         return payload
 
 
-def query(path, cookies=None):
-    data = request_payload(API + path, cookies)
+def response_content(data):
     if isinstance(data, dict):
         code = data.get("code")
         if code == 200 and isinstance(data.get("content"), dict):
@@ -105,6 +106,26 @@ def query(path, cookies=None):
         if type(code) is int and 500 <= code <= 599:
             raise LookupError(f"치지직 서버 응답 오류 (HTTP {code})")
     raise LookupError("치지직 API 응답 오류")
+
+
+def query(path, cookies=None):
+    return response_content(request_payload(API + path, cookies))
+
+
+def vod_payload(video, cookies):
+    v2 = f"{API}/v2/videos/{video}"
+    try:
+        payload = request_http(f"{API}/v3/videos/{video}", cookies)
+    except TransportFailure as primary_error:
+        try:
+            payload = request_payload(v2, cookies)
+        except LookupError as fallback_error:
+            raise LookupError(f"다시보기 정보 조회 실패 · v3 {primary_error} · v2 {fallback_error}") from None
+    else:
+        if isinstance(payload, dict) and payload.get("code") == 404:
+            payload = request_payload(v2, cookies)
+    response_content(payload)
+    return payload
 
 
 def profile(channel):
@@ -124,7 +145,7 @@ def live(channel, cookies=None):
 
 
 def vod(video, cookies=None):
-    data = query(f"/v2/videos/{video}", cookies)
+    data = vod_payload(video, cookies)["content"]
     if type(data.get("adult")) is not bool:
         raise LookupError("다시보기의 시청 제한 정보를 확인할 수 없습니다")
     if not isinstance(data.get("channel"), dict) or not data["channel"].get("channelName"):
@@ -143,8 +164,8 @@ class StreamlinkApiAdapter(requests.adapters.HTTPAdapter):
             return super().send(request, **kwargs)
         try:
             payload = self.get_payload(request.url, self.cookies)
-        except BrowserTransportError as error:
-            raise requests.exceptions.ConnectionError(str(error), request=request) from None
+        except (BrowserTransportError, LookupError) as error:
+            raise requests.exceptions.ConnectionError(str(error), request=request) from error
         response = requests.Response()
         response.status_code = 200
         response.url = request.url
@@ -157,11 +178,10 @@ class StreamlinkApiAdapter(requests.adapters.HTTPAdapter):
 
 
 def configure_streamlink(session, item, cookies, *, video=False):
-    if browser_transport is None or not prefer_browser:
-        return
-    adapter = StreamlinkApiAdapter(browser_transport, cookies)
     if video:
+        adapter = StreamlinkApiAdapter(lambda _url, session_cookies: vod_payload(item, session_cookies), cookies)
         session.mount(f"{API}/v2/videos/{item}", adapter)
-    else:
+    elif browser_transport is not None and prefer_browser:
+        adapter = StreamlinkApiAdapter(browser_transport, cookies)
         session.mount(f"{API}/v2/channels/{item}/live-detail", adapter)
         session.mount(f"{API}/v1/channels/{item}/live-playback-json", adapter)

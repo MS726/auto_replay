@@ -392,7 +392,7 @@ class Manager:
                 downloaded = stage / output.name
                 length, _ = await video_processor.probe(downloaded)
                 if expected and abs(length - expected) > max(3, min(30, expected * .01)):
-                    raise ValueError("다운로드한 다시보기의 재생 시간이 원본과 일치하지 않습니다")
+                    raise ValueError(f"다운로드한 다시보기의 길이가 원본과 다릅니다 (받은 영상 {length:.0f}초, 원본 {expected:.0f}초)")
                 if stop.is_set():
                     return
                 downloaded.replace(output)
@@ -400,9 +400,13 @@ class Manager:
                             (datetime.now(KST).isoformat(), key))
         except Exception as error:
             if not stop.is_set():
-                message = str(error) if isinstance(error, (ValueError, RuntimeError, chzzk_api.LookupError)) else type(error).__name__
-                self.db.execute("UPDATE broadcasts SET state='vod_failed',error=? WHERE id=?", (message[:200], key))
-                self.note(f"{key} 다시보기 다운로드 실패 ({type(error).__name__})")
+                message = recorder.vod_error_message(error)
+                if message is None and isinstance(error, (ValueError, RuntimeError, chzzk_api.LookupError)):
+                    message = str(error)
+                error_type = type(error).__name__
+                detail = " ".join((message or error_type).split())[:200]
+                self.db.execute("UPDATE broadcasts SET state='vod_failed',error=? WHERE id=?", (detail, key))
+                self.note(f"{key} 다시보기 다운로드 실패 ({error_type}) · {detail}")
         finally:
             self.vod_progress.pop(key, None)
             self.vod_percent.pop(key, None)
@@ -550,6 +554,25 @@ class Manager:
             self.db.execute("UPDATE uploads SET state='queued',retries=0,ready=0,error=NULL "
                             "WHERE broadcast=? AND part=? AND state='failed'", (key, part))
 
+    def idle_live_history(self, row):
+        return row["state"] == "open" and row["live_id"] > 0 and row["id"] not in self.stops
+
+    def remove_history(self, key):
+        row = self.db.conn.execute(
+            "SELECT id,live_id,state FROM broadcasts WHERE id=? AND history_hidden=0", (key,)).fetchone()
+        if not row:
+            return False
+        if self.idle_live_history(row):
+            # Keep automatic recording from silently reopening the dismissed session.
+            updated = self.db.execute(
+                "UPDATE broadcasts SET history_hidden=1,state='failed',data=json_set(data,'$.manual_stop',json('true')) "
+                "WHERE id=? AND state='open' AND history_hidden=0", (key,))
+            return bool(updated.rowcount)
+        updated = self.db.execute(
+            "UPDATE broadcasts SET history_hidden=1 WHERE id=? AND state IN ('archived','failed') AND history_hidden=0",
+            (key,))
+        return bool(updated.rowcount)
+
     def snapshot(self):
         channels = self.db.channels()
         recordings = {}
@@ -561,9 +584,14 @@ class Manager:
                     None if stop.is_set() else key)
             except FileNotFoundError:
                 pass
-        broadcasts = [dict(row) for row in self.db.conn.execute("SELECT * FROM broadcasts ORDER BY rowid DESC LIMIT 500")]
+        broadcasts = [dict(row) for row in self.db.conn.execute(
+            "SELECT * FROM broadcasts WHERE history_hidden=0 ORDER BY rowid DESC LIMIT 500")]
         for row in broadcasts:
             key = row["id"]
+            if self.idle_live_history(row):
+                row["idle_live"] = True
+            elif row["state"] == "open" and (stop := self.stops.get(key)) is not None and not stop.is_set():
+                row["can_stop_recording"] = True
             if key in self.vod_stops and row["state"] == "vod_paused":
                 row["state"] = "vod_stopping"
             if path := self.vod_progress.get(key):
