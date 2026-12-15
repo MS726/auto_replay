@@ -2,6 +2,7 @@
   "folder": "Recordings",
   "quality": "best",
   "poll": 30,
+  "inbox_alerts": false,
   "end_checks": 2,
   "drain": 45,
   "recordings": 4,

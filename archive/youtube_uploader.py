@@ -8,9 +8,11 @@ import requests
 from . import credential_store as secrets
 
 API = "https://www.googleapis.com/youtube/v3/videos"
+CHANNELS = "https://www.googleapis.com/youtube/v3/channels"
 INSERT = "https://www.googleapis.com/upload/youtube/v3/videos"
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
           "https://www.googleapis.com/auth/youtube.readonly"]
+PRIVACY = ("private", "unlisted", "public")
 CHUNK = 8 * 1024**2
 
 class UploadError(Exception):
@@ -30,13 +32,39 @@ def connect(client_file):
     import json
     secrets.put("google", json.loads(credentials.to_json()))
 
-def authorized_session():
+def authorized_session(info=None):
     from google.auth.transport.requests import AuthorizedSession
     from google.oauth2.credentials import Credentials
-    info = secrets.get("google")
+    if info is None:
+        info = secrets.get("google")
     if not info:
         raise UploadError("YouTube 계정 연결 필요")
     return AuthorizedSession(Credentials.from_authorized_user_info(info, SCOPES))
+
+
+def account_status():
+    info = secrets.get("google")
+    if not info:
+        return "연결 안 됨"
+    with authorized_session(info) as session:
+        response = request(session, "GET", CHANNELS, params={
+            "mine": "true", "part": "snippet", "maxResults": 50,
+            "fields": "items(id,snippet(title,customUrl))",
+        })
+        if response.status_code == 404:
+            return "연결됨 · YouTube 업로드 채널을 찾을 수 없음"
+        check(response)
+    try:
+        channels = []
+        for item in response.json()["items"]:
+            name = item["snippet"]["title"]
+            handle = item["snippet"].get("customUrl") or item["id"]
+            channels.append(f"{name} ({handle})")
+    except (KeyError, ValueError, TypeError):
+        raise UploadError("YouTube 채널 정보를 확인할 수 없습니다") from None
+    if not channels:
+        return "연결됨 · YouTube 업로드 채널을 찾을 수 없음"
+    return "연결됨 · " + "\n".join(channels)
 
 def request(session, method, url, **kwargs):
     try:
@@ -117,8 +145,10 @@ def upload(row, metadata, mark_attempted, progress):
                            headers={"Content-Range": f"bytes */{total}"})
         check(response)
         if response.status_code != 308:
+            progress(100, 0)
             return video_id(response)
         start = offset(response, total)
+        progress(start * 100 / total, 0)
         started = time.monotonic()
         initial = start
         with path.open("rb") as handle:

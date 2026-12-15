@@ -12,6 +12,7 @@ from .logger import setup
 from .monitor import EndConfirmation
 
 KST = ZoneInfo("Asia/Seoul")
+REMOVABLE_UPLOAD_STATES = ("done", "failed", "uncertain")
 
 def broadcast_metadata(observed, channel):
     start = observed.get("openDate")
@@ -23,6 +24,27 @@ def broadcast_metadata(observed, channel):
                 title=observed.get("liveTitle") or "방송", adult=observed["adult"],
                 category=observed.get("liveCategoryValue") or observed.get("liveCategory") or "",
                 upload=channel.get("upload", False), privacy=channel.get("privacy", "private"))
+
+
+def broadcast_upload_status(rows, progress):
+    states = {row["state"] for row in rows}
+    if "uncertain" in states:
+        return "Studio에서 확인 필요"
+    if "failed" in states:
+        return "업로드 실패"
+    if "uploading" in states:
+        total = sum(row["size"] for row in rows)
+        if total:
+            transferred = sum(row["size"] * (100 if row["video"] else
+                              progress.get((row["broadcast"], row["part"]), (0, 0))[0]) for row in rows)
+            return f"전송 중 · {min(99, int(transferred / total))}%"
+        return "전송 중"
+    if "queued" in states:
+        return "업로드 대기"
+    if "checking" in states:
+        return "YouTube 처리 중 · 전송 100%"
+    return "업로드 완료" if states == {"done"} else ""
+
 
 class Manager:
     async def run(self):
@@ -49,6 +71,9 @@ class Manager:
         self.stopping = False
         self.limit = asyncio.Semaphore(self.settings["recordings"])
         self.api_limit = asyncio.Lock()
+        self.inbox_online = False
+        self.inbox_wakeup = asyncio.Event()
+        inbox = asyncio.create_task(self.watch_inbox())
         try:
             while not self.stopping:
                 for cid, data in self.db.channels().items():
@@ -57,18 +82,20 @@ class Manager:
                 self.schedule()
                 await asyncio.sleep(.5)
         finally:
+            inbox.cancel()
             for task in self.monitors.values():
                 task.cancel()
             for event in self.stops.values():
                 event.set()
             for event in self.vod_stops.values():
                 event.request_now()
-            await asyncio.gather(*self.monitors.values(), *self.tasks.values(), return_exceptions=True)
+            await asyncio.gather(inbox, *self.monitors.values(), *self.tasks.values(), return_exceptions=True)
             self.db.conn.close()
 
     def save_settings(self, values):
         config.save(values)
         self.settings = values
+        self.inbox_wakeup.set()
 
     async def register(self, cid, data):
         previous = self.db.channels().get(cid)
@@ -101,6 +128,64 @@ class Manager:
             finally:
                 await asyncio.sleep(.35)
 
+    def set_inbox_online(self, online):
+        if self.inbox_online and not online:
+            for pending_check in self.watch_checks.values():
+                pending_check.set()
+        self.inbox_online = online
+
+    def accept_inbox(self, broadcasts, seen):
+        if seen is not None:
+            channels = self.db.channels()
+            for cid in {cid for key, cid in broadcasts.items() if key not in seen}:
+                if channels.get(cid, {}).get("enabled"):
+                    self.request_channel_check(cid)
+        return dict(list((broadcasts if seen is None else seen | broadcasts).items())[-512:])
+
+    async def watch_inbox(self):
+        seen = None
+        credential_version = self.credential_version
+        status = None
+        while not self.stopping:
+            message = None
+            delay = 5
+            online = False
+            if self.settings["inbox_alerts"] and any(c["enabled"] for c in self.db.channels().values()):
+                delay = max(15, self.settings["poll"])
+                if credential_version != self.credential_version:
+                    credential_version = self.credential_version
+                    seen = None
+                try:
+                    cookies = await self.cookies()
+                    broadcasts = await asyncio.to_thread(chzzk_api.live_notifications, cookies)
+                    if self.settings["inbox_alerts"] and credential_version == self.credential_version:
+                        seen = self.accept_inbox(broadcasts, seen)
+                        online = True
+                        message = "치지직 수신함 연결됨 · 새 방송 시작 알림을 확인합니다"
+                except chzzk_api.LookupError as error:
+                    message = f"치지직 수신함 확인 실패 · 일반 상태 확인 사용 · {error}"
+                except Exception as error:
+                    message = f"치지직 수신함 확인 실패 · 일반 상태 확인 사용 ({type(error).__name__})"
+            else:
+                seen = None
+            self.set_inbox_online(online)
+            if message and message != status:
+                self.note(message)
+            status = message
+            try:
+                await asyncio.wait_for(self.inbox_wakeup.wait(), delay)
+            except TimeoutError:
+                pass
+            self.inbox_wakeup.clear()
+
+    def live_check_delay(self, cid, failures):
+        interval = max(5, self.settings["poll"])
+        backoff = min(900, interval * 2 ** min(failures, 5))
+        if (self.inbox_online and cid not in self.last_live
+                and not any(key.startswith(cid + "-") for key in self.stops)):
+            return max(300, backoff)
+        return backoff
+
     async def watch(self, cid):
         check = self.watch_checks[cid] = asyncio.Event()
         failures = 0
@@ -124,7 +209,7 @@ class Manager:
                 self.note(f"{cid} {self.status[cid]}")
                 failures += 1
             try:
-                await asyncio.wait_for(check.wait(), min(900, max(5, self.settings["poll"]) * 2 ** min(failures, 5)))
+                await asyncio.wait_for(check.wait(), self.live_check_delay(cid, failures))
             except TimeoutError:
                 pass
             check.clear()
@@ -305,9 +390,12 @@ class Manager:
                 self.tasks[job] = asyncio.create_task(self.send(row))
                 available -= 1
 
-    async def queue_vod(self, video, upload, *, folder=None):
-        key = f"vod-{video}"
-        if self.db.conn.execute("SELECT 1 FROM broadcasts WHERE id=?", (key,)).fetchone():
+    async def queue_vod(self, video, upload, *, folder=None, privacy=None):
+        if privacy is not None and privacy not in youtube_uploader.PRIVACY:
+            raise ValueError("지원하지 않는 YouTube 공개 범위입니다")
+        video = chzzk_api.video_id(video)
+        live_id = -int(video)
+        if self.db.vod_registration(live_id)["visible"]:
             return False
         cookies = await self.cookies()
         async with self.api_limit:
@@ -332,13 +420,26 @@ class Manager:
         data.update(video=video, video_date=data["date"] if recorded else None,
                     source_url=f"{chzzk_api.WEB}/video/{video}",
                     duration=duration if type(duration) in {int, float} and duration > 0 else None,
-                    quality=profile.get("quality") or self.settings["quality"])
-        destination = Path(folder or profile.get("folder") or self.settings["folder"]).expanduser().resolve() / key
-        inserted = self.db.execute(
-            "INSERT INTO broadcasts(id,channel,live_id,data,folder,state) "
-            "VALUES(?,?,?,?,?,'vod_queued') ON CONFLICT(id) DO NOTHING",
-            (key, cid, -int(video), json.dumps(data), str(destination)))
-        return bool(inserted.rowcount)
+                    quality=profile.get("quality") or self.settings["quality"],
+                    privacy="private" if vod["adult"] else privacy or data["privacy"])
+        base = Path(folder or profile.get("folder") or self.settings["folder"]).expanduser().resolve()
+        with self.db.conn:
+            self.db.conn.execute("BEGIN IMMEDIATE")
+            registration = self.db.vod_registration(live_id)
+            if registration["visible"]:
+                return False
+            take = registration["next_take"]
+            key = f"vod-{video}" if take == 1 else f"vod-{video}-{take}"
+            destination = base / key
+            while destination.exists() or destination.is_symlink():
+                take += 1
+                key = f"vod-{video}-{take}"
+                destination = base / key
+            self.db.conn.execute(
+                "INSERT INTO broadcasts(id,channel,live_id,data,folder,state,take) "
+                "VALUES(?,?,?,?,?,'vod_queued',?)",
+                (key, cid, live_id, json.dumps(data), str(destination), take))
+        return True
 
     def set_vod_folder(self, key, folder):
         if key in self.vod_stops:
@@ -349,6 +450,8 @@ class Manager:
         if not row or (Path(row["folder"]) / "capture-00000001.ts").is_file():
             return False
         destination = Path(folder).expanduser().resolve() / key
+        if destination != Path(row["folder"]) and (destination.exists() or destination.is_symlink()):
+            return False
         self.db.execute("UPDATE broadcasts SET folder=? WHERE id=?", (str(destination), key))
         return True
 
@@ -552,7 +655,7 @@ class Manager:
             self.db.execute("UPDATE broadcasts SET state='ended',error=NULL WHERE id=? AND state='failed'", (key,))
         else:
             self.db.execute("UPDATE uploads SET state='queued',retries=0,ready=0,error=NULL "
-                            "WHERE broadcast=? AND part=? AND state='failed'", (key, part))
+                            "WHERE broadcast=? AND part=? AND state='failed' AND history_hidden=0", (key, part))
 
     def idle_live_history(self, row):
         return row["state"] == "open" and row["live_id"] > 0 and row["id"] not in self.stops
@@ -573,6 +676,13 @@ class Manager:
             (key,))
         return bool(updated.rowcount)
 
+    def remove_upload_history(self, key, part):
+        updated = self.db.execute(
+            "UPDATE uploads SET history_hidden=1 "
+            "WHERE broadcast=? AND part=? AND history_hidden=0 AND state IN (?,?,?)",
+            (key, part, *REMOVABLE_UPLOAD_STATES))
+        return bool(updated.rowcount)
+
     def snapshot(self):
         channels = self.db.channels()
         recordings = {}
@@ -586,8 +696,15 @@ class Manager:
                 pass
         broadcasts = [dict(row) for row in self.db.conn.execute(
             "SELECT * FROM broadcasts WHERE history_hidden=0 ORDER BY rowid DESC LIMIT 500")]
+        upload_groups = {}
+        for row in self.db.conn.execute(
+                "SELECT broadcast,part,size,state,video FROM uploads WHERE broadcast IN "
+                "(SELECT id FROM broadcasts WHERE history_hidden=0 ORDER BY rowid DESC LIMIT 500)"):
+            upload_groups.setdefault(row["broadcast"], []).append(row)
         for row in broadcasts:
             key = row["id"]
+            if group := upload_groups.get(key):
+                row["upload_status"] = broadcast_upload_status(group, self.progress)
             if self.idle_live_history(row):
                 row["idle_live"] = True
             elif row["state"] == "open" and (stop := self.stops.get(key)) is not None and not stop.is_set():
@@ -603,7 +720,8 @@ class Manager:
                 row["download_percent"] = self.vod_percent[key]
             if key in self.processing_progress:
                 row["processing_progress"] = self.processing_progress[key]
-        uploads = [dict(row) for row in self.db.conn.execute("SELECT * FROM uploads ORDER BY rowid DESC LIMIT 500")]
+        uploads = [dict(row) for row in self.db.conn.execute(
+            "SELECT * FROM uploads WHERE history_hidden=0 ORDER BY rowid DESC LIMIT 500")]
         target = Path(self.settings["folder"]).expanduser().resolve()
         while not target.exists() and target != target.parent:
             target = target.parent

@@ -1,0 +1,14 @@
+CHZZK Auto Archive — Windows 10/11 64비트
+
+1. ZIP 압축을 모두 풀고 CHZZK Auto Archive.exe를 실행하세요.
+   _internal 폴더는 EXE와 같은 위치에 두세요. Python은 따로 설치할 필요가 없습니다.
+
+2. 녹화, 다운로드, MP4 변환에는 FFmpeg와 FFprobe가 필요합니다.
+   https://ffmpeg.org/download.html 에서 Windows 빌드를 받아 압축을 풀고,
+   ffmpeg.exe와 ffprobe.exe가 들어 있는 bin 폴더를 사용자 Path에 추가하세요.
+   새 PowerShell에서 ffmpeg -version과 ffprobe -version으로 확인하세요.
+
+3. 앱에서 방송인 추가 또는 다시보기 추가를 누르세요.
+   네이버와 YouTube 연결은 계정 메뉴에서 설정하고 연동 상태에서 확인합니다.
+
+자세한 조작 방법과 문제 해결은 사용법.md를 참고하세요.

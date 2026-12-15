@@ -16,9 +16,9 @@ from PySide6.QtWidgets import (
 
 from . import chzzk_api, config, credential_store, naver_auth, startup, youtube_uploader
 from .cookie_manager import netscape
-from .task_manager import Manager
+from .task_manager import Manager, REMOVABLE_UPLOAD_STATES
 
-APP_VERSION = "2026.12.09.1"
+APP_VERSION = "2026.12.11.1"
 APP_TITLE = f"CHZZK Auto Archive {APP_VERSION}"
 STATES = dict(open="방송 중", ended="변환 대기", processing="영상 처리 중", archived="저장 완료",
               vod_queued="다운로드 대기", vod_downloading="다운로드 중", vod_stopping="다운로드 정리 중",
@@ -26,10 +26,11 @@ STATES = dict(open="방송 중", ended="변환 대기", processing="영상 처�
               failed="실패", queued="업로드 대기", uploading="전송 중", checking="YouTube 처리 중",
               done="완료", uncertain="Studio에서 결과 확인 필요")
 QUALITY = ["auto", "best", "1080p", "720p", "480p"]
-PRIVACY = ["private", "unlisted", "public"]
+PRIVACY = youtube_uploader.PRIVACY
 PRIVACY_LABELS = ["비공개", "일부 공개", "공개"]
+PRIVACY_OPTIONS = list(zip(PRIVACY_LABELS, PRIVACY))
 
-def options(parent, title, items, default_folder=None):
+def options(parent, title, items, default_folder=None, note=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     layout = QVBoxLayout(dialog)
@@ -77,6 +78,8 @@ def options(parent, title, items, default_folder=None):
     scroll.setWidgetResizable(True)
     scroll.setWidget(body)
     layout.addWidget(scroll)
+    if note:
+        layout.addWidget(QLabel(note))
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.button(QDialogButtonBox.StandardButton.Ok).setText("저장")
     buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
@@ -95,6 +98,58 @@ def options(parent, title, items, default_folder=None):
         else:
             result[key] = kind(control.text().strip())
     return result
+
+
+class AccountStatusDialog(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.owner = window
+        self.requests = {}
+        self.setWindowTitle("연동 상태")
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.naver = self.status_label()
+        self.youtube = self.status_label()
+        form.addRow("네이버 계정", self.naver)
+        form.addRow("YouTube 업로드 채널", self.youtube)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("닫기")
+        buttons.addButton("새로고침", QDialogButtonBox.ButtonRole.ActionRole).clicked.connect(self.refresh)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(490, self.sizeHint().height())
+
+    @staticmethod
+    def status_label():
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        label.setWordWrap(True)
+        return label
+
+    def refresh(self):
+        self.probe(self.naver, naver_auth.account_status)
+        self.probe(self.youtube, youtube_uploader.account_status)
+
+    def probe(self, label, callback):
+        request_id = self.requests[label] = object()
+        label.setText("확인 중…")
+
+        def lookup():
+            try:
+                return callback()
+            except (chzzk_api.LookupError, youtube_uploader.UploadError) as error:
+                return str(error)
+            except Exception as error:
+                return f"확인 실패 ({type(error).__name__})"
+
+        def show_result(value):
+            if self.requests.get(label) is request_id:
+                label.setText(value)
+
+        self.owner.background(lookup, show_result)
+
 
 class Window(QMainWindow):
     result = Signal(object, object)
@@ -116,6 +171,7 @@ class Window(QMainWindow):
         self.channel_data = {}
         self.processing_rows = {}
         self.upload_rows = {}
+        self.accounts_dialog = None
         self.notice.connect(lambda value: self.statusBar().showMessage(value, 10000))
         self.result.connect(self.display_result)
         self.tabs = QTabWidget()
@@ -124,8 +180,8 @@ class Window(QMainWindow):
             "방송인", "자동 녹화", "방송 상태", "화질", "녹화 시작", "경과", "용량"],
             (235, 100, 190, 85, 130, 105, 100))
         self.processing = self.table("녹화 및 영상 처리", [
-            "방송", "상태", "진행률", "영상 날짜", "종료 시간", "저장 폴더", "오류"],
-            (265, 130, 65, 95, 130, 165, 195))
+            "방송", "상태", "진행률", "YouTube 업로드", "영상 날짜", "종료 시간", "저장 폴더", "오류"],
+            (245, 125, 67, 158, 95, 125, 140, 175))
         self.uploads = self.table("YouTube", [
             "파일", "상태", "진행률", "전송 속도", "시도", "영상 URL", "오류"],
             (240, 125, 65, 95, 65, 185, 215))
@@ -137,15 +193,20 @@ class Window(QMainWindow):
         for label, callback in [("방송인 추가", self.add_channel), ("다시보기 추가", self.add_vod),
                                 ("환경설정", self.preferences)]:
             menu.addAction(label, callback)
+        self.remove_upload_action = menu.addAction("업로드 기록 삭제", self.remove_selected_upload_history)
+        self.tabs.currentChanged.connect(self.update_upload_history_action)
+        self.uploads.itemSelectionChanged.connect(self.update_upload_history_action)
+        self.update_upload_history_action()
         for table in (self.channels, self.processing, self.uploads):
             table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             table.customContextMenuRequested.connect(lambda position, table=table: self.show_row_menu(table, position))
         auth = self.menuBar().addMenu("계정")
+        auth.addAction("연동 상태", self.show_account_status)
+        auth.addSeparator()
         for label, callback in [
                 ("네이버 로그인", self.browser_login), ("네이버 공식 로그인 사이트", naver_auth.open_login),
                 ("쿠키 파일 가져오기", self.import_cookies), ("쿠키 직접 입력", self.manual_cookies),
                 ("네이버 연결 해제", self.disconnect_naver),
-                ("네이버 세션 및 시청 권한 확인", self.verify_naver),
                 ("YouTube 계정 연결", self.connect_google), ("YouTube 연결 해제", self.disconnect_google)]:
             auth.addAction(label, callback)
         self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay), self)
@@ -233,6 +294,7 @@ class Window(QMainWindow):
             STATES[row["state"]], self.upload_progress(row, progress)[0],
             self.upload_progress(row, progress)[1], row["retries"],
             f"https://youtu.be/{row['video']}" if row["video"] else "", row["error"]]) for row in uploads))
+        self.update_upload_history_action()
         self.setWindowTitle(f"{APP_TITLE}  ·  여유 공간 {free / 1024**3:.1f} GiB")
         try:
             with (config.ROOT / "archive.log").open("rb") as handle:
@@ -272,7 +334,8 @@ class Window(QMainWindow):
                 percent = "0%" if data.get("duration") else "확인 불가"
         ended = datetime.fromisoformat(row["ended"]).strftime("%Y-%m-%d %H:%M") if row["ended"] else ""
         video_date = data.get("video_date", data.get("date")) if is_vod else data.get("date")
-        return [label, state, percent, video_date or "확인 불가", ended, row["folder"], row["error"]]
+        return [label, state, percent, row.get("upload_status", ""), video_date or "확인 불가",
+                ended, row["folder"], row["error"]]
 
     @staticmethod
     def record_cells(record):
@@ -286,7 +349,8 @@ class Window(QMainWindow):
     def upload_progress(row, progress):
         value = progress.get((row["broadcast"], row["part"]))
         if value:
-            return f"{value[0]:.1f}%", f"{value[1] / 1024**2:.2f} MiB/s"
+            percent, speed = value
+            return f"{percent:.1f}%", f"{speed / 1024**2:.2f} MiB/s" if speed else ""
         return ("100%" if row["video"] else ""), ""
 
     @staticmethod
@@ -294,6 +358,16 @@ class Window(QMainWindow):
         row = table.currentRow()
         item = table.item(row, 0) if row >= 0 else None
         return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def update_upload_history_action(self):
+        self.remove_upload_action.setVisible(self.tabs.currentWidget() is self.uploads)
+        key = self.current(self.uploads)
+        row = self.upload_rows.get(tuple(key)) if key and self.uploads.selectedItems() else None
+        self.remove_upload_action.setEnabled(bool(row and row["state"] in REMOVABLE_UPLOAD_STATES))
+
+    def remove_selected_upload_history(self):
+        if key := self.current(self.uploads):
+            self.remove_history(*key)
 
     def show_row_menu(self, table, position):
         row_number = table.rowAt(position.y())
@@ -327,8 +401,12 @@ class Window(QMainWindow):
         if table is self.processing and (row := self.processing_rows.get(key)):
             return self.processing_actions(key, row)
         if table is self.uploads and (row := self.upload_rows.get(tuple(key))):
+            actions = []
             if row["state"] == "failed":
-                return [("업로드 재시도", lambda: self.retry(*key))]
+                actions.append(("업로드 재시도", lambda: self.retry(*key)))
+            if row["state"] in REMOVABLE_UPLOAD_STATES:
+                actions.append(("기록 삭제", lambda: self.remove_history(*key)))
+            return actions
         return []
 
     def processing_actions(self, key, row):
@@ -361,11 +439,22 @@ class Window(QMainWindow):
             actions.append(("오류 상세 보기", lambda: self.show_error(row["error"])))
         return actions
 
-    def remove_history(self, key):
+    def remove_history(self, key, part=None):
+        if part is None:
+            prompt = "이 항목을 녹화 및 영상 처리 목록에서 삭제할까요?"
+            details = "목록에서 기록을 삭제합니다. 영상 파일은 저장 폴더에서 확인할 수 있습니다."
+            success = "목록에서 기록을 삭제했습니다."
+            if key.startswith("vod-"):
+                details = "기존 영상 파일은 보관됩니다. 같은 다시보기를 새로 추가할 수 있습니다."
+                success = "기록 삭제 완료 · 같은 다시보기를 다시 추가할 수 있습니다."
+        else:
+            prompt = "이 항목을 YouTube 업로드 목록에서 삭제할까요?"
+            details = "앱의 목록에서만 기록을 삭제합니다. YouTube 영상과 PC의 파일은 보관됩니다."
+            success = "YouTube 목록에서 업로드 기록을 삭제했습니다."
         dialog = QMessageBox(self)
         dialog.setWindowTitle("기록 삭제")
-        dialog.setText("이 항목을 녹화 및 영상 처리 목록에서 삭제할까요?")
-        dialog.setInformativeText("목록에 표시되는 기록을 삭제합니다. 영상 파일은 저장 폴더에서 확인할 수 있습니다.")
+        dialog.setText(prompt)
+        dialog.setInformativeText(details)
         keep = dialog.addButton("취소", QMessageBox.ButtonRole.RejectRole)
         remove = dialog.addButton("기록 삭제", QMessageBox.ButtonRole.DestructiveRole)
         dialog.setDefaultButton(keep)
@@ -373,11 +462,13 @@ class Window(QMainWindow):
         dialog.exec()
         if dialog.clickedButton() is remove:
             def removed(result):
-                message = "목록에서 기록을 삭제했습니다." if result else "삭제할 수 있는 기록이 없습니다."
-                self.notice.emit(message)
+                self.notice.emit(success if result else "삭제할 수 있는 기록이 없습니다.")
                 self.refresh()
 
-            self.call(lambda: self.manager.remove_history(key), removed)
+            if part is None:
+                self.call(lambda: self.manager.remove_history(key), removed)
+            else:
+                self.call(lambda: self.manager.remove_upload_history(key, part), removed)
 
     def show_error(self, message):
         dialog = QMessageBox(self)
@@ -468,8 +559,8 @@ class Window(QMainWindow):
         values = options(self, "다시보기 추가", [
             ("video", "치지직 다시보기 주소", "", None),
             ("folder", "저장 폴더", "", None),
-            ("upload", "변환 후 YouTube 업로드", False, None),
-        ], default_folder=self.settings["folder"])
+            ("privacy", "변환 후 YouTube 업로드", "", [("업로드 안 함", ""), *PRIVACY_OPTIONS]),
+        ], default_folder=self.settings["folder"], note="19세 다시보기는 비공개로 업로드됩니다.")
         if values is None:
             return
         try:
@@ -479,7 +570,9 @@ class Window(QMainWindow):
             return
 
         async def enqueue():
-            return await self.manager.queue_vod(video, values["upload"], folder=values["folder"])
+            privacy = values["privacy"] or None
+            return await self.manager.queue_vod(video, privacy is not None,
+                                                folder=values["folder"], privacy=privacy)
 
         def queued(added):
             self.notice.emit("다시보기를 대기열에 추가했습니다." if added else "이미 추가된 다시보기입니다.")
@@ -497,7 +590,7 @@ class Window(QMainWindow):
 
         def saved(changed):
             self.notice.emit("다시보기 저장 폴더를 변경했습니다." if changed
-                             else "다운로드 중이거나 저장을 마친 작업의 폴더는 변경할 수 없습니다.")
+                             else "저장 폴더를 변경할 수 없습니다. 다운로드 상태와 해당 경로의 기존 폴더를 확인하세요.")
             self.refresh()
 
         self.call(lambda: self.manager.set_vod_folder(key, values["folder"]), saved)
@@ -517,6 +610,7 @@ class Window(QMainWindow):
 
     def preferences(self):
         fields = dict(folder="기본 녹화 폴더", quality="기본 녹화 화질", poll="감지 주기 (초)",
+                      inbox_alerts="치지직 수신함으로 방송 시작 감지",
                       end_checks="종료 최소 확인 횟수", drain="종료 후 수신 대기 (초)",
                       recordings="동시 녹화 수", uploads="동시 업로드 수",
                       privacy="일반 방송 기본 공개 범위", adult="19세 방송 자동 녹화",
@@ -524,7 +618,7 @@ class Window(QMainWindow):
                       limit_bytes="파일 용량 제한 (바이트)", retries="자동 재시도 횟수",
                       delete_uploaded="처리 완료 후 업로드 MP4 삭제", tray="닫기 창에 트레이 최소화 표시",
                       dark="다크 모드", filename="파일명 형식", title="YouTube 제목 형식")
-        choices = {"quality": [(q, q) for q in QUALITY], "privacy": list(zip(PRIVACY_LABELS, PRIVACY))}
+        choices = {"quality": [(q, q) for q in QUALITY], "privacy": PRIVACY_OPTIONS}
         current = self.settings.copy()
         if sys.platform == "win32":
             fields["autostart"] = "Windows 시작 시 자동 실행"
@@ -602,12 +696,15 @@ class Window(QMainWindow):
     def store_cookies(self, cookies):
         def finished(_):
             self.manager_changed()
-            self.notice.emit("네이버 세션 저장 · 계정 메뉴에서 실제 시청 권한을 확인하세요")
+            self.refresh_account_status()
+            self.notice.emit("네이버 세션 저장 · 계정 → 연동 상태에서 확인하세요")
         self.background(lambda: naver_auth.connect(cookies), finished)
 
     def manager_changed(self):
         def change():
             self.manager.credential_version += 1
+            self.manager.set_inbox_online(False)
+            self.manager.inbox_wakeup.set()
             for event in self.manager.stops.values():
                 event.set()
         self.call(change)
@@ -630,30 +727,37 @@ class Window(QMainWindow):
         self.store_cookies(values)
 
     def disconnect_naver(self):
-        self.background(naver_auth.disconnect, lambda _: self.manager_changed())
+        def disconnected(_):
+            self.manager_changed()
+            self.refresh_account_status()
+            self.notice.emit("네이버 연결 해제")
+        self.background(naver_auth.disconnect, disconnected)
 
-    def verify_naver(self):
-        cid = self.current(self.channels)
-        def verify():
-            cookies = naver_auth.session()
-            if not cookies:
-                return "네이버 세션이 저장되어 있지 않습니다"
-            if not cid:
-                return "세션 저장됨 · 시청 권한을 확인할 방송인을 선택하세요"
-            live = chzzk_api.live(cid, cookies)
-            if live["status"] == "OPEN" and live["adult"]:
-                return ("19세 방송 재생 정보 확인" if live.get("livePlaybackJson")
-                        else "세션 만료·성인 인증·시청 권한 확인 필요")
-            return "세션 저장됨 · 진행 중인 19세 방송에서 시청 권한 확인 가능"
-        self.background(verify, self.notice.emit)
+    def show_account_status(self):
+        if self.accounts_dialog is None:
+            self.accounts_dialog = AccountStatusDialog(self)
+        self.accounts_dialog.show()
+        self.accounts_dialog.raise_()
+        self.accounts_dialog.activateWindow()
+        self.accounts_dialog.refresh()
+
+    def refresh_account_status(self):
+        if self.accounts_dialog is not None and self.accounts_dialog.isVisible():
+            self.accounts_dialog.refresh()
 
     def connect_google(self):
         path, _ = QFileDialog.getOpenFileName(self, "Google 데스크톱 OAuth 클라이언트", filter="JSON (*.json)")
         if path:
-            self.background(lambda: youtube_uploader.connect(path), lambda _: self.notice.emit("YouTube 계정 연결 완료"))
+            def connected(_):
+                self.refresh_account_status()
+                self.notice.emit("YouTube 계정 연결 완료")
+            self.background(lambda: youtube_uploader.connect(path), connected)
 
     def disconnect_google(self):
-        self.background(lambda: credential_store.remove("google"), lambda _: self.notice.emit("YouTube 연결 해제"))
+        def disconnected(_):
+            self.refresh_account_status()
+            self.notice.emit("YouTube 연결 해제")
+        self.background(lambda: credential_store.remove("google"), disconnected)
 
     def quit(self):
         self.closing = True

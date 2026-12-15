@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import requests
 
-from archive import chzzk_api, cookie_manager, recorder, recovery, video_processor, youtube_uploader
+from archive import chzzk_api, cookie_manager, naver_auth, recorder, recovery, video_processor, youtube_uploader
 from archive.database import Database
 from archive.monitor import EndConfirmation
-from archive.task_manager import Manager, broadcast_metadata
+from archive.task_manager import Manager, broadcast_metadata, broadcast_upload_status
 
 class MonitorTests(unittest.TestCase):
     def test_invalid_status_is_not_closed(self):
@@ -137,6 +137,117 @@ class MonitorTests(unittest.TestCase):
             ".naver.com.example\tTRUE\t/\tTRUE\t0\tNID_SES\tbad")
         self.assertEqual(cookies, {"NID_AUT": "abc", "NID_SES": "def"})
 
+class InboxTests(unittest.IsolatedAsyncioTestCase):
+    def test_notification_parser_reads_only_chzzk_live_alerts(self):
+        first, second = "a" * 32, "b" * 32
+        response = Mock(status_code=200)
+        response.json.return_value = {"code": 200, "content": {"result": {"today": [
+            {"notificationId": 123, "notificationType": "GLIVE_LIVE_OPEN",
+             "read": True, "landingPcUrl": f"/live/{first}"},
+            {"notificationId": 124, "notificationType": "GLIVE_LIVE_OPEN",
+             "landingUrl": f"https://chzzk.naver.com/live/{second}?test=1"},
+            {"notificationId": 125, "notificationType": "GLIVE_VIDEO_UPLOAD",
+             "landingPcUrl": f"/live/{first}"},
+            {"notificationId": 126, "notificationType": "GLIVE_LIVE_OPEN",
+             "landingPcUrl": f"https://example.com/live/{first}"},
+        ], "recentWeek": []}}}
+        cookies = {"NID_AUT": "test", "NID_SES": "test"}
+        with patch.object(chzzk_api.requests, "get", return_value=response) as get:
+            with self.assertRaisesRegex(chzzk_api.LookupError, "네이버 로그인"):
+                chzzk_api.live_notifications(None)
+            self.assertEqual(chzzk_api.live_notifications(cookies), {"123": first, "124": second})
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args[0], chzzk_api.INBOX_URL)
+        self.assertEqual(get.call_args.kwargs["cookies"], cookies)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+
+    async def test_new_alert_wakes_only_its_enabled_channel_and_failure_restores_polling(self):
+        first, second, disabled = "a" * 32, "b" * 32, "c" * 32
+        manager = Manager()
+        manager.settings = {"inbox_alerts": True, "poll": 30}
+        manager.db = Mock()
+        manager.db.channels.return_value = {
+            first: {"enabled": True}, second: {"enabled": True}, disabled: {"enabled": False}
+        }
+        manager.watch_checks = {cid: asyncio.Event() for cid in (first, second, disabled)}
+        manager.inbox_wakeup = asyncio.Event()
+        manager.inbox_online = manager.stopping = False
+        manager.credential_version = 0
+        manager.cookies = AsyncMock(return_value={"NID_AUT": "test", "NID_SES": "test"})
+        manager.note = Mock()
+        manager.last_live, manager.stops = {}, {}
+        baseline_ready = asyncio.Event()
+        fallback_ready = asyncio.Event()
+
+        def report(message):
+            if "연결됨" in message:
+                baseline_ready.set()
+            if "일반 상태 확인 사용" in message:
+                fallback_ready.set()
+
+        manager.note.side_effect = report
+        responses = [
+            {"old": second},
+            {"old": second, "new": first, "ignored": disabled},
+            chzzk_api.TransportFailure("test timeout"),
+        ]
+        with patch.object(chzzk_api, "live_notifications", side_effect=responses):
+            inbox = asyncio.create_task(manager.watch_inbox())
+            try:
+                await asyncio.wait_for(baseline_ready.wait(), 3)
+                self.assertFalse(any(check.is_set() for check in manager.watch_checks.values()))
+                self.assertEqual(manager.live_check_delay(first, 0), 300)
+                manager.stops[first + "-123"] = asyncio.Event()
+                self.assertEqual(manager.live_check_delay(first, 0), 30)
+                manager.inbox_wakeup.set()
+                await asyncio.wait_for(manager.watch_checks[first].wait(), 3)
+                self.assertFalse(manager.watch_checks[second].is_set())
+                self.assertFalse(manager.watch_checks[disabled].is_set())
+                manager.inbox_wakeup.set()
+                await asyncio.wait_for(fallback_ready.wait(), 3)
+                self.assertTrue(manager.watch_checks[second].is_set())
+                self.assertEqual(manager.live_check_delay(second, 0), 30)
+            finally:
+                inbox.cancel()
+                await asyncio.gather(inbox, return_exceptions=True)
+
+
+class AccountStatusTests(unittest.TestCase):
+    def test_naver_shows_authenticated_nickname_and_detects_an_expired_session(self):
+        cookies = {"NID_AUT": "test", "NID_SES": "test"}
+        with patch.object(naver_auth, "session", return_value=cookies), \
+                patch.object(chzzk_api, "request_http") as request:
+            request.return_value = {"code": 200, "content": {"loggedIn": True, "nickname": "테스터"}}
+            self.assertEqual(naver_auth.account_status(), "연결됨 · 치지직 닉네임 테스터")
+            request.assert_called_once_with(chzzk_api.GAME_API + "/user/getUserStatus", cookies, origin=chzzk_api.WEB)
+            request.return_value["content"]["loggedIn"] = False
+            with self.assertRaisesRegex(chzzk_api.LookupError, "로그인 만료"):
+                naver_auth.account_status()
+
+    def test_youtube_shows_the_actual_authorized_channel(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"items": [{"id": "UC123", "snippet": {
+            "title": "테스트 채널", "customUrl": "@tester",
+        }}]}
+        with patch.object(youtube_uploader.secrets, "get", return_value={"refresh_token": "test"}), \
+                patch.object(youtube_uploader, "authorized_session") as authorized, \
+                patch.object(youtube_uploader, "request", return_value=response) as request:
+            session = authorized.return_value.__enter__.return_value
+            self.assertEqual(youtube_uploader.account_status(), "연결됨 · 테스트 채널 (@tester)")
+            self.assertEqual(request.call_args.args, (session, "GET", youtube_uploader.CHANNELS))
+            self.assertEqual(request.call_args.kwargs["params"]["mine"], "true")
+
+    def test_disconnected_accounts_do_not_contact_either_provider(self):
+        with patch.object(naver_auth, "session", return_value=None), \
+                patch.object(chzzk_api, "request_http") as naver, \
+                patch.object(youtube_uploader.secrets, "get", return_value=None), \
+                patch.object(youtube_uploader, "authorized_session") as youtube:
+            self.assertEqual(naver_auth.account_status(), "연결 안 됨")
+            self.assertEqual(youtube_uploader.account_status(), "연결 안 됨")
+            naver.assert_not_called()
+            youtube.assert_not_called()
+
+
 class RecoveryTests(unittest.TestCase):
     def test_recovery_keeps_attempt_marker_and_part_identity(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -239,6 +350,63 @@ class ManualStopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DatabaseMigrationTests(unittest.TestCase):
+    def test_legacy_upload_history_can_be_removed_without_deleting_files_or_active_jobs(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder / "archive.sqlite3"
+        media = folder / "saved.mp4"
+        media.write_bytes(b"saved video")
+        legacy = sqlite3.connect(path)
+        try:
+            with legacy:
+                legacy.executescript("""
+                    CREATE TABLE uploads (
+                        broadcast TEXT NOT NULL, part INTEGER NOT NULL, file TEXT NOT NULL,
+                        size INTEGER NOT NULL, mtime INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+                        video TEXT, retries INTEGER NOT NULL DEFAULT 0, ready REAL NOT NULL DEFAULT 0,
+                        error TEXT, attempted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(broadcast, part));
+                """)
+                legacy.executemany("INSERT INTO uploads(broadcast,part,file,size,mtime,state,video) VALUES(?,?,?,?,?,?,?)", [
+                    ("vod-123", 1, str(media), 11, 0, "done", "abcdefghijk"),
+                    ("vod-124", 1, str(media), 11, 0, "failed", None),
+                    ("vod-124", 2, str(media), 11, 0, "uncertain", None),
+                    ("vod-124", 3, str(media), 11, 0, "queued", None),
+                    ("vod-124", 4, str(media), 11, 0, "uploading", None),
+                    ("vod-124", 5, str(media), 11, 0, "checking", "lmnopqrstuv"),
+                ])
+        finally:
+            legacy.close()
+
+        manager = Manager()
+        manager.settings = {"folder": str(folder)}
+        manager.status, manager.record_info, manager.stops = {}, {}, {}
+        manager.vod_progress, manager.vod_percent, manager.processing_progress = {}, {}, {}
+        manager.vod_stops, manager.progress = {}, {}
+        manager.db = Database(path)
+        try:
+            manager.db.execute("INSERT INTO broadcasts(id,channel,live_id,data,folder,state) VALUES(?,?,?,?,?,?)",
+                               ("vod-123", "channel", -123, "{}", str(folder), "archived"))
+            self.assertEqual(len(manager.snapshot()[5]), 6)
+            self.assertTrue(manager.remove_upload_history("vod-123", 1))
+            self.assertTrue(manager.remove_upload_history("vod-124", 1))
+            self.assertTrue(manager.remove_upload_history("vod-124", 2))
+            self.assertFalse(manager.remove_upload_history("vod-123", 1))
+            for part in (3, 4, 5):
+                self.assertFalse(manager.remove_upload_history("vod-124", part))
+            manager.retry("vod-124", 1)
+        finally:
+            manager.db.conn.close()
+
+        manager.db = Database(path)
+        self.addCleanup(manager.db.conn.close)
+        broadcasts, uploads = manager.snapshot()[4:6]
+        self.assertEqual(broadcasts[0]["upload_status"], "업로드 완료")
+        self.assertEqual({row["state"] for row in uploads}, {"queued", "uploading", "checking"})
+        original = manager.db.conn.execute("SELECT video,state,history_hidden FROM uploads WHERE broadcast='vod-123'").fetchone()
+        self.assertEqual(tuple(original), ("abcdefghijk", "done", 1))
+        retry = manager.db.conn.execute("SELECT state FROM uploads WHERE broadcast='vod-124' AND part=1").fetchone()
+        self.assertEqual(retry["state"], "failed")
+        self.assertEqual(media.read_bytes(), b"saved video")
+
     def test_legacy_broadcasts_are_preserved_and_allow_a_second_take(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(tmp) / "archive.sqlite3"
@@ -356,6 +524,69 @@ class VodTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.manager.queue_vod("123", upload))
             self.assertFalse(await self.manager.queue_vod("123", upload))
         return self.manager.db.conn.execute("SELECT * FROM broadcasts WHERE id='vod-123'").fetchone()
+
+    async def test_deleting_vod_history_allows_a_new_download_and_keeps_the_previous_upload(self):
+        original = await self.queue(upload=True)
+        original_folder = Path(original["folder"])
+        original_folder.mkdir()
+        saved_video = original_folder / "이전 다시보기.mp4"
+        saved_video.write_bytes(b"previous recording")
+        self.manager.db.execute("UPDATE broadcasts SET state='archived' WHERE id=?", (original["id"],))
+        self.manager.db.execute(
+            "INSERT INTO uploads(broadcast,part,file,size,mtime) VALUES(?,?,?,?,?)",
+            (original["id"], 0, str(saved_video), saved_video.stat().st_size, saved_video.stat().st_mtime_ns))
+
+        # Replays may return different channel metadata later, but their video number is stable.
+        self.metadata["channel"]["channelId"] = "b" * 32
+        with patch.object(chzzk_api, "vod", return_value=self.metadata):
+            self.assertFalse(await self.manager.queue_vod("123", False))
+            self.assertTrue(self.manager.remove_history(original["id"]))
+            first, duplicate = await asyncio.gather(
+                self.manager.queue_vod("123", False), self.manager.queue_vod("123", False))
+        self.assertEqual(sorted((first, duplicate)), [False, True])
+        retry = self.manager.db.conn.execute("SELECT * FROM broadcasts WHERE history_hidden=0").fetchone()
+        self.assertEqual((retry["id"], retry["take"], retry["state"]), ("vod-123-2", 2, "vod_queued"))
+        self.assertEqual(Path(retry["folder"]), original_folder.with_name("vod-123-2"))
+        self.assertEqual(json.loads(retry["data"])["video"], "123")
+        self.assertFalse(json.loads(retry["data"])["upload"])
+        self.assertEqual(saved_video.read_bytes(), b"previous recording")
+        upload = self.manager.db.conn.execute("SELECT broadcast,file FROM uploads").fetchone()
+        self.assertEqual(tuple(upload), (original["id"], str(saved_video)))
+
+    async def test_legacy_hidden_vod_reserves_the_next_unused_folder(self):
+        previous = await self.queue()
+        self.manager.db.execute("UPDATE broadcasts SET state='archived',history_hidden=1 WHERE id=?", (previous["id"],))
+        existing = Path(self.folder) / "vod-123-2"
+        existing.mkdir()
+        original_source = existing / "capture-00000001.ts"
+        original_source.write_bytes(b"old media")
+        with patch.object(chzzk_api, "vod", return_value=self.metadata):
+            self.assertTrue(await self.manager.queue_vod("123", False))
+        retry = self.manager.db.conn.execute("SELECT * FROM broadcasts WHERE history_hidden=0").fetchone()
+        self.assertEqual((retry["take"], retry["folder"]), (3, str(Path(self.folder) / "vod-123-3")))
+        other = Path(self.folder) / "other"
+        (other / retry["id"]).mkdir(parents=True)
+        self.assertFalse(self.manager.set_vod_folder(retry["id"], other))
+        self.assertEqual(original_source.read_bytes(), b"old media")
+
+    async def test_replay_upload_uses_the_selected_privacy_and_keeps_adult_replays_private(self):
+        self.manager.cookies.return_value = {"NID_AUT": "test", "NID_SES": "test"}
+        self.manager.settings.update(title="{title}", retries=0, delete_uploaded=False)
+        self.manager.progress = {}
+        with patch.object(chzzk_api, "vod", return_value=self.metadata):
+            for video, privacy in zip(("123", "124", "125"), youtube_uploader.PRIVACY):
+                self.assertTrue(await self.manager.queue_vod(video, True, privacy=privacy))
+            self.metadata["adult"] = True
+            self.assertTrue(await self.manager.queue_vod("126", True, privacy="public"))
+        for video, expected in zip(("123", "124", "125", "126"), ("private", "unlisted", "public", "private")):
+            key = f"vod-{video}"
+            job = {"broadcast": key, "part": 0, "video": None, "retries": 0}
+            with patch.object(youtube_uploader, "upload", return_value="abcdefghijk") as upload, \
+                    patch.object(youtube_uploader, "processing_status", return_value="succeeded"), \
+                    patch.object(youtube_uploader.secrets, "remove"):
+                await self.manager.send(job)
+            metadata = upload.call_args.args[1]
+            self.assertEqual(metadata["status"]["privacyStatus"], expected)
 
     async def test_stopped_download_can_be_queued_again_without_enabling_upload(self):
         row = await self.queue()
@@ -569,6 +800,20 @@ class VodTests(unittest.IsolatedAsyncioTestCase):
 
 
 class UploadTests(unittest.TestCase):
+    def test_combined_upload_status_distinguishes_bytes_sent_and_youtube_processing(self):
+        first = {"broadcast": "vod-123", "part": 1, "size": 300, "state": "done", "video": "video-one"}
+        second = {"broadcast": "vod-123", "part": 2, "size": 100, "state": "queued", "video": None}
+        rows = [first, second]
+        self.assertEqual(broadcast_upload_status(rows, {}), "업로드 대기")
+        second["state"] = "uploading"
+        self.assertEqual(broadcast_upload_status(rows, {("vod-123", 2): (50, 100)}), "전송 중 · 87%")
+        second.update(state="checking", video="video-two")
+        self.assertEqual(broadcast_upload_status(rows, {}), "YouTube 처리 중 · 전송 100%")
+        second["state"] = "done"
+        self.assertEqual(broadcast_upload_status(rows, {}), "업로드 완료")
+        second["state"] = "failed"
+        self.assertEqual(broadcast_upload_status(rows, {}), "업로드 실패")
+
     def test_confirmed_offset(self):
         response = Mock(headers={"Range": "bytes=0-4194303"})
         self.assertEqual(youtube_uploader.offset(response, 10000000), 4194304)
@@ -595,12 +840,14 @@ class UploadTests(unittest.TestCase):
                        attempted=1, broadcast="test", part=0)
             response = Mock(status_code=201)
             response.json.return_value = {"id": "abcdefghijk"}
+            progress = Mock()
             with patch.object(youtube_uploader.secrets, "get",
                               return_value={"url": "https://www.googleapis.com/upload"}), \
                     patch.object(youtube_uploader, "authorized_session"), \
                     patch.object(youtube_uploader, "request", side_effect=[
                         Mock(status_code=308, headers={"Range": "bytes=0-2"}), response]) as request:
-                self.assertEqual(youtube_uploader.upload(row, {}, Mock(), Mock()), "abcdefghijk")
+                self.assertEqual(youtube_uploader.upload(row, {}, Mock(), progress), "abcdefghijk")
+                self.assertEqual(progress.call_args_list[0].args, (50, 0))
                 self.assertEqual(request.call_args.kwargs["data"], b"def")
                 self.assertEqual(request.call_args.kwargs["headers"]["Content-Range"], "bytes 3-5/6")
 

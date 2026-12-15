@@ -23,6 +23,7 @@ class Database:
             size INTEGER NOT NULL, mtime INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
             video TEXT, retries INTEGER NOT NULL DEFAULT 0, ready REAL NOT NULL DEFAULT 0,
             error TEXT, attempted INTEGER NOT NULL DEFAULT 0,
+            history_hidden INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(broadcast, part));
         """)
         self.conn.execute(BROADCASTS_SCHEMA)
@@ -38,6 +39,10 @@ class Database:
         elif "history_hidden" not in broadcast_columns:
             with self.conn:
                 self.conn.execute("ALTER TABLE broadcasts ADD COLUMN history_hidden INTEGER NOT NULL DEFAULT 0")
+        upload_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(uploads)")}
+        if "history_hidden" not in upload_columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE uploads ADD COLUMN history_hidden INTEGER NOT NULL DEFAULT 0")
 
     def execute(self, sql, parameters=()):
         with self.conn:
@@ -51,3 +56,9 @@ class Database:
         return self.conn.execute(
             "SELECT * FROM broadcasts WHERE channel=? AND live_id=? ORDER BY take DESC LIMIT 1",
             (channel, live_id)).fetchone()
+
+    def vod_registration(self, live_id):
+        return self.conn.execute(
+            "SELECT COALESCE(MAX(take),0)+1 AS next_take, MAX(history_hidden=0) AS visible "
+            "FROM broadcasts WHERE live_id=?",
+            (live_id,)).fetchone()

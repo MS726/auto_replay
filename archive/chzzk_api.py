@@ -9,6 +9,8 @@ from .network import BrowserTransportError, proxies_for
 
 API = "https://api.chzzk.naver.com/service"
 WEB = "https://chzzk.naver.com"
+GAME_API = "https://comm-api.game.naver.com/nng_main/v1"
+INBOX_URL = GAME_API + "/notification/?limit=20"
 
 class LookupError(Exception):
     pass
@@ -45,12 +47,13 @@ browser_transport = None
 prefer_browser = False
 
 
-def request_http(url, cookies):
+def request_http(url, cookies, *, origin=None):
+    headers = {"Accept": "application/json", "Referer": WEB + "/", "User-Agent": STREAM_USER_AGENT}
+    if origin:
+        headers["Origin"] = origin
     try:
         response = requests.get(url, cookies=cookies, timeout=(8, 12), allow_redirects=False,
-                                proxies=proxies_for(url),
-                                headers={"Accept": "application/json", "Referer": WEB + "/",
-                                         "User-Agent": STREAM_USER_AGENT})
+                                proxies=proxies_for(url), headers=headers)
     except requests.exceptions.SSLError:
         raise TransportFailure("치지직 HTTPS 인증서 확인 실패") from None
     except requests.exceptions.ProxyError:
@@ -141,6 +144,42 @@ def live(channel, cookies=None):
         raise LookupError("알 수 없는 치지직 방송 상태")
     if status == "OPEN" and (type(data.get("liveId")) is not int or type(data.get("adult")) is not bool):
         raise LookupError("방송 식별 정보 누락")
+    return data
+
+
+def live_notifications(cookies):
+    if not cookies:
+        raise LookupError("수신함을 확인하려면 네이버 로그인 연결이 필요합니다")
+    groups = response_content(request_http(INBOX_URL, cookies, origin=WEB)).get("result")
+    if not isinstance(groups, dict) or any(not isinstance(items, list) for items in groups.values()):
+        raise LookupError("치지직 수신함 응답 형식을 확인할 수 없습니다")
+    broadcasts = {}
+    for items in groups.values():
+        for item in items:
+            if not isinstance(item, dict) or item.get("notificationType") != "GLIVE_LIVE_OPEN":
+                continue
+            key = item.get("notificationId")
+            link = item.get("landingPcUrl") or item.get("landingUrl")
+            if type(key) not in (str, int) or not key or not isinstance(link, str):
+                continue
+            try:
+                url = urlsplit(link)
+            except ValueError:
+                continue
+            if (url.netloc or url.scheme) and (url.scheme, url.netloc) != ("https", "chzzk.naver.com"):
+                continue
+            match = re.fullmatch(r"/live/([0-9a-fA-F]{32})/?", url.path)
+            if match:
+                broadcasts[str(key)] = match[1].lower()
+    return broadcasts
+
+
+def login_profile(cookies):
+    data = response_content(request_http(GAME_API + "/user/getUserStatus", cookies, origin=WEB))
+    if data.get("loggedIn") is False:
+        raise LookupError("네이버 로그인 만료 · 다시 연결하세요")
+    if data.get("loggedIn") is not True:
+        raise LookupError("네이버 로그인 상태를 확인할 수 없습니다")
     return data
 
 

@@ -7,7 +7,7 @@ DEFAULTS = dict(folder=str(Path.home() / "Videos" / "CHZZK"), quality="best", po
                 end_checks=2, drain=45, recordings=4, uploads=1, privacy="private",
                 adult=True, general_session=True, split_seconds=43140,
                 limit_bytes=250000000000, retries=6, delete_uploaded=False, tray=True,
-                dark=True, filename="{date}_{name}_{title}", title="[{date}] {name} - {title}")
+                dark=True, inbox_alerts=False, filename="{date}_{name}_{title}", title="[{date}] {name} - {title}")
 
 def load():
     path = ROOT / "settings.json"
